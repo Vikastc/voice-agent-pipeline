@@ -8,6 +8,7 @@
 const state = {
   currentAudioObj: null,         // the audio element currently playing
   pendingClips: {},              // seq -> TTS blob (filled out of order)
+  failedClips: new Set(),        // seqs whose TTS request failed/aborted
   nextToPlay: 0,                 // ordering cursor
   isPlaying: false,              // single-flight drain lock
   playbackSession: 0,            // bumped on interrupt; kills stale async work
@@ -510,6 +511,7 @@ async function speak(text = '', seq = 0) {
   activeTtsRequests++;
 
   let response = null;
+  let succeeded = false;
   try {
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
@@ -569,10 +571,15 @@ async function speak(text = '', seq = 0) {
 
     if (session !== state.playbackSession) return;
 
+    succeeded = true;
     state.pendingClips[seq] = audioBlob;
     drainQueue(session);
   } finally {
     activeTtsRequests--;
+    if (!succeeded && session === state.playbackSession) {
+      state.failedClips.add(seq);
+      drainQueue(session);
+    }
   }
 }
 
@@ -623,7 +630,7 @@ async function drainQueue(session) {
         } catch (err) {
           console.warn('🔇 Clip playback failed for seq', seq, err);
         }
-      } else if (state.responseFullyGenerated) {
+      } else if (state.failedClips.has(state.nextToPlay) || (state.responseFullyGenerated && activeTtsRequests === 0)) {
         const remaining = Object.keys(state.pendingClips)
           .map(Number)
           .sort((a, b) => a - b);
@@ -677,6 +684,7 @@ function interruptPlayback() {
   }
 
   state.pendingClips = {};
+  state.failedClips = new Set();
   state.nextToPlay = 0;
 }
 
@@ -834,6 +842,8 @@ async function startBargeInMonitor() {
       if (burstStart && now - prevLoudAt > BARGE_IN.gapToleranceMs) burstStart = 0;
 
       if (
+        !whisperRecorder &&
+        !whisperUploading &&
         bargeInTimingAction({
           loud: false,
           paused: state.tentativePause,
@@ -884,7 +894,16 @@ let whisperChunks = [];
 let whisperStartedAt = 0;
 let whisperLastVoiceAt = 0;
 let whisperActiveLoudMs = 0;
+let whisperBargeInActive = false;
 let whisperUploading = false;
+
+function maybeResumeAfterWhisper() {
+  if (state.tentativePause && !whisperRecorder && !whisperUploading) {
+    if (Date.now() - state.lastLoudAt >= BARGE_IN.resumeQuietMs) {
+      resumeForAcknowledgment();
+    }
+  }
+}
 
 function getSupportedRecorderMime() {
   if (typeof MediaRecorder === 'undefined') return '';
@@ -911,6 +930,7 @@ function startWhisperUtterance(now) {
   whisperStartedAt = now;
   whisperLastVoiceAt = now;
   whisperActiveLoudMs = 0;
+  whisperBargeInActive = state.tentativePause || lastBargeInAt > 0;
   whisperRecorder = rec;
 
   rec.ondataavailable = (e) => {
@@ -927,17 +947,28 @@ function stopWhisperUtterance(discard = false) {
 
   const durationMs = Date.now() - whisperStartedAt;
   const activeLoudMs = whisperActiveLoudMs;
+  const fromBargeIn = whisperBargeInActive || state.tentativePause || lastBargeInAt > 0;
+  whisperBargeInActive = false;
 
   rec.onstop = async () => {
     const chunks = whisperChunks;
     whisperChunks = [];
-    if (discard || !running) return;
-    if (durationMs < WHISPER_MIN_MS || activeLoudMs < WHISPER_MIN_LOUD_MS) return;
+    if (discard || !running) {
+      maybeResumeAfterWhisper();
+      return;
+    }
+    if (durationMs < WHISPER_MIN_MS || activeLoudMs < WHISPER_MIN_LOUD_MS) {
+      maybeResumeAfterWhisper();
+      return;
+    }
 
     const blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
-    if (blob.size < WHISPER_MIN_BYTES) return;
+    if (blob.size < WHISPER_MIN_BYTES) {
+      maybeResumeAfterWhisper();
+      return;
+    }
 
-    await transcribeWithWhisper(blob);
+    await transcribeWithWhisper(blob, fromBargeIn);
   };
 
   try {
@@ -945,9 +976,10 @@ function stopWhisperUtterance(discard = false) {
   } catch {}
 }
 
-async function transcribeWithWhisper(blob) {
+async function transcribeWithWhisper(blob, fromBargeIn = false) {
   if (!authToken || !running) return;
   whisperUploading = true;
+  let handled = false;
   try {
     const res = await fetch('/api/stt', {
       method: 'POST',
@@ -972,11 +1004,14 @@ async function transcribeWithWhisper(blob) {
     const data = await res.json();
     const raw = (data.text || '').replace(/\[.*?\]|\(.*?\)/g, '').trim();
     if (!raw) return;
-    processTranscript(raw);
+    handled = processTranscript(raw, { fromBargeIn });
   } catch (err) {
     console.warn('⚠️ Whisper STT request failed:', err);
   } finally {
     whisperUploading = false;
+    if (!handled) {
+      maybeResumeAfterWhisper();
+    }
   }
 }
 
@@ -1001,6 +1036,9 @@ function tickWhisperVad(rms, now, dt) {
   if (rms >= WHISPER_VAD_KEEP) {
     whisperLastVoiceAt = now;
     whisperActiveLoudMs += dt;
+    if (state.tentativePause || lastBargeInAt > 0) {
+      whisperBargeInActive = true;
+    }
   }
 
   if (now - whisperLastVoiceAt >= WHISPER_SILENCE_MS || now - whisperStartedAt >= WHISPER_MAX_MS) {
@@ -1030,23 +1068,23 @@ function enableWhisperFallback(reason) {
   }
 }
 
-function processTranscript(transcript) {
+function processTranscript(transcript, { fromBargeIn = false } = {}) {
   transcript = (transcript || '').trim();
-  if (!transcript) return;
+  if (!transcript) return false;
 
   console.log('User:', transcript);
 
   if (speakerSafeMode && (isAgentSpeaking() || Date.now() - state.lastPlaybackEndedAt < 600)) {
     console.log('🔇 Speaker mode: ignoring mic input while speaking:', transcript);
     addEvent('🔇 (ignored during speech)');
-    return;
+    return false;
   }
 
   const echoCleaned = stripAgentEcho(transcript, state.recentSpoken);
   if (echoCleaned.isEcho) {
     console.log('🔇 Ignoring echo matching agent speech:', transcript);
     addEvent('🔇 (ignored my own voice)');
-    return;
+    return false;
   }
 
   const cleanTranscript = echoCleaned.cleaned;
@@ -1057,17 +1095,18 @@ function processTranscript(transcript) {
   if (isLikelyEcho(cleanTranscript, state.recentSpoken)) {
     console.log('🔇 Ignoring echo matching agent speech:', cleanTranscript);
     addEvent('🔇 (ignored my own voice)');
-    return;
+    return false;
   }
 
-  const recentlyBargedIn = lastBargeInAt > 0 && Date.now() - lastBargeInAt < BARGE_IN_ECHO_GRACE_MS;
+  const recentlyBargedIn = fromBargeIn || (lastBargeInAt > 0 && Date.now() - lastBargeInAt < BARGE_IN_ECHO_GRACE_MS);
   if (isAgentSpeaking() && !state.tentativePause && !recentlyBargedIn) {
     console.log('🔇 Ignoring likely echo of agent speech:', cleanTranscript);
     addEvent('🔇 (ignored my own voice)');
-    return;
+    return false;
   }
 
   handleTurn(cleanTranscript);
+  return true;
 }
 
 function createRecognition() {
