@@ -447,11 +447,19 @@ app.post(
 
     try {
       const contentType = req.headers['content-type'] || 'audio/webm';
-      const ext = contentType.includes('wav') ? 'wav' : contentType.includes('mp4') ? 'mp4' : 'webm';
-      const blob = new Blob([audioBuffer], { type: contentType });
+      const mimeBase = contentType.split(';')[0].trim() || 'audio/webm';
+      const ext = mimeBase.includes('wav')
+        ? 'wav'
+        : mimeBase.includes('mp4')
+          ? 'mp4'
+          : mimeBase.includes('ogg')
+            ? 'ogg'
+            : 'webm';
+      const blob = new Blob([audioBuffer], { type: mimeBase });
       const formData = new FormData();
       formData.append('file', blob, `speech.${ext}`);
       formData.append('model', 'whisper-1');
+      formData.append('language', 'en');
 
       const upstream = await fetch('https://api.openai.com/v1/audio/transcriptions', {
         method: 'POST',

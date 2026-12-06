@@ -748,6 +748,7 @@ let bargeAudioCtx = null;
 
 function stopBargeInMonitor() {
   monitorActive = false;
+  stopWhisperUtterance(true);
   try { bargeAudioCtx?.close(); } catch {}
   bargeAudioCtx = null;
   try { bargeStream?.getTracks().forEach((t) => t.stop()); } catch {}
@@ -779,11 +780,14 @@ async function startBargeInMonitor() {
   const samples = new Uint8Array(analyser.fftSize);
   let loudFrames = 0;
   let burstStart = 0;
+  let lastTickAt = Date.now();
 
   function tick() {
     if (!monitorActive) return;
 
     const now = Date.now();
+    const dt = Math.min(100, Math.max(0, now - lastTickAt));
+    lastTickAt = now;
     const rms = getMicRms(analyser, samples);
     const loudEnough = rms >= BARGE_IN.rmsThreshold;
     const prevLoudAt = state.lastLoudAt;
@@ -792,6 +796,7 @@ async function startBargeInMonitor() {
       if (speakerSafeMode && isAgentSpeaking()) {
         loudFrames = 0;
         burstStart = 0;
+        stopWhisperUtterance(true);
         requestAnimationFrame(tick);
         return;
       }
@@ -843,6 +848,10 @@ async function startBargeInMonitor() {
       }
     }
 
+    if (sttMode === 'whisper' && running) {
+      tickWhisperVad(rms, now, dt);
+    }
+
     requestAnimationFrame(tick);
   }
 
@@ -858,6 +867,208 @@ let recognitionWatchdog = null;
 let recognitionRestartPending = false;
 let consecutiveDeadRestarts = 0; // resultless restarts → engine went deaf (Chrome bug)
 let rebuildsSinceResult = 0;     // fresh engines built since the last successful transcript
+let sttMode = 'webspeech';       // 'webspeech' | 'whisper' (auto-fallback for Brave/Safari/Firefox)
+let consecutiveNetworkErrors = 0;
+
+// Whisper STT fallback (for browsers where Web Speech API is blocked/missing)
+const WHISPER_VAD_START = 0.035;
+const WHISPER_VAD_KEEP = 0.025;
+const WHISPER_SILENCE_MS = 850;
+const WHISPER_MAX_MS = 15000;
+const WHISPER_MIN_MS = 450;
+const WHISPER_MIN_LOUD_MS = 160;
+const WHISPER_MIN_BYTES = 1500;
+
+let whisperRecorder = null;
+let whisperChunks = [];
+let whisperStartedAt = 0;
+let whisperLastVoiceAt = 0;
+let whisperActiveLoudMs = 0;
+let whisperUploading = false;
+
+function getSupportedRecorderMime() {
+  if (typeof MediaRecorder === 'undefined') return '';
+  const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'];
+  for (const type of candidates) {
+    if (MediaRecorder.isTypeSupported(type)) return type;
+  }
+  return '';
+}
+
+function startWhisperUtterance(now) {
+  if (whisperRecorder || whisperUploading || !bargeStream || typeof MediaRecorder === 'undefined') return;
+
+  const mimeType = getSupportedRecorderMime();
+  let rec;
+  try {
+    rec = mimeType ? new MediaRecorder(bargeStream, { mimeType }) : new MediaRecorder(bargeStream);
+  } catch (err) {
+    console.warn('⚠️ MediaRecorder init failed:', err);
+    return;
+  }
+
+  whisperChunks = [];
+  whisperStartedAt = now;
+  whisperLastVoiceAt = now;
+  whisperActiveLoudMs = 0;
+  whisperRecorder = rec;
+
+  rec.ondataavailable = (e) => {
+    if (e.data && e.data.size > 0) whisperChunks.push(e.data);
+  };
+
+  rec.start(200);
+}
+
+function stopWhisperUtterance(discard = false) {
+  const rec = whisperRecorder;
+  if (!rec) return;
+  whisperRecorder = null;
+
+  const durationMs = Date.now() - whisperStartedAt;
+  const activeLoudMs = whisperActiveLoudMs;
+
+  rec.onstop = async () => {
+    const chunks = whisperChunks;
+    whisperChunks = [];
+    if (discard || !running) return;
+    if (durationMs < WHISPER_MIN_MS || activeLoudMs < WHISPER_MIN_LOUD_MS) return;
+
+    const blob = new Blob(chunks, { type: rec.mimeType || 'audio/webm' });
+    if (blob.size < WHISPER_MIN_BYTES) return;
+
+    await transcribeWithWhisper(blob);
+  };
+
+  try {
+    if (rec.state !== 'inactive') rec.stop();
+  } catch {}
+}
+
+async function transcribeWithWhisper(blob) {
+  if (!authToken || !running) return;
+  whisperUploading = true;
+  try {
+    const res = await fetch('/api/stt', {
+      method: 'POST',
+      headers: {
+        'Content-Type': blob.type || 'audio/webm',
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: blob,
+    });
+    if (res.status === 401) {
+      showAuthModal();
+      return;
+    }
+    if (res.status === 403) {
+      showQuotaModal();
+      return;
+    }
+    if (!res.ok) {
+      console.warn('⚠️ Whisper STT error:', res.status);
+      return;
+    }
+    const data = await res.json();
+    const raw = (data.text || '').replace(/\[.*?\]|\(.*?\)/g, '').trim();
+    if (!raw) return;
+    processTranscript(raw);
+  } catch (err) {
+    console.warn('⚠️ Whisper STT request failed:', err);
+  } finally {
+    whisperUploading = false;
+  }
+}
+
+function tickWhisperVad(rms, now, dt) {
+  const recentlyBargedIn = lastBargeInAt > 0 && now - lastBargeInAt < BARGE_IN_ECHO_GRACE_MS;
+  const blockedByPlayback =
+    (speakerSafeMode && (isAgentSpeaking() || now - state.lastPlaybackEndedAt < 600)) ||
+    (isAgentSpeaking() && !state.tentativePause && !recentlyBargedIn);
+
+  if (!whisperRecorder) {
+    if (!blockedByPlayback && rms >= WHISPER_VAD_START) {
+      startWhisperUtterance(now);
+    }
+    return;
+  }
+
+  if (speakerSafeMode && isAgentSpeaking()) {
+    stopWhisperUtterance(true);
+    return;
+  }
+
+  if (rms >= WHISPER_VAD_KEEP) {
+    whisperLastVoiceAt = now;
+    whisperActiveLoudMs += dt;
+  }
+
+  if (now - whisperLastVoiceAt >= WHISPER_SILENCE_MS || now - whisperStartedAt >= WHISPER_MAX_MS) {
+    stopWhisperUtterance(false);
+  }
+}
+
+function enableWhisperFallback(reason) {
+  if (sttMode === 'whisper') return;
+  sttMode = 'whisper';
+  console.log(`🎙 Switching to Whisper STT fallback (${reason})`);
+
+  recognitionRestartPending = false;
+  if (recognitionWatchdog) {
+    clearInterval(recognitionWatchdog);
+    recognitionWatchdog = null;
+  }
+  if (recognition) {
+    try { recognition.onend = null; } catch {}
+    try { recognition.onerror = null; } catch {}
+    try { recognition.abort(); } catch {}
+    recognition = null;
+  }
+  if (running && !isAgentSpeaking()) {
+    setOrbState('listening');
+    setStatus('Listening (Whisper)');
+  }
+}
+
+function processTranscript(transcript) {
+  transcript = (transcript || '').trim();
+  if (!transcript) return;
+
+  console.log('User:', transcript);
+
+  if (speakerSafeMode && (isAgentSpeaking() || Date.now() - state.lastPlaybackEndedAt < 600)) {
+    console.log('🔇 Speaker mode: ignoring mic input while speaking:', transcript);
+    addEvent('🔇 (ignored during speech)');
+    return;
+  }
+
+  const echoCleaned = stripAgentEcho(transcript, state.recentSpoken);
+  if (echoCleaned.isEcho) {
+    console.log('🔇 Ignoring echo matching agent speech:', transcript);
+    addEvent('🔇 (ignored my own voice)');
+    return;
+  }
+
+  const cleanTranscript = echoCleaned.cleaned;
+  if (echoCleaned.strippedCount > 0) {
+    console.log('✂️ Stripped merged agent speech:', transcript, '→', cleanTranscript);
+  }
+
+  if (isLikelyEcho(cleanTranscript, state.recentSpoken)) {
+    console.log('🔇 Ignoring echo matching agent speech:', cleanTranscript);
+    addEvent('🔇 (ignored my own voice)');
+    return;
+  }
+
+  const recentlyBargedIn = lastBargeInAt > 0 && Date.now() - lastBargeInAt < BARGE_IN_ECHO_GRACE_MS;
+  if (isAgentSpeaking() && !state.tentativePause && !recentlyBargedIn) {
+    console.log('🔇 Ignoring likely echo of agent speech:', cleanTranscript);
+    addEvent('🔇 (ignored my own voice)');
+    return;
+  }
+
+  handleTurn(cleanTranscript);
+}
 
 function createRecognition() {
   const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -871,54 +1082,19 @@ function createRecognition() {
     lastRecognitionActivity = Date.now();
     consecutiveDeadRestarts = 0;
     rebuildsSinceResult = 0;
+    consecutiveNetworkErrors = 0;
     let transcript = '';
     for (let i = event.resultIndex; i < event.results.length; i++) {
       if (event.results[i].isFinal) {
         transcript += event.results[i][0].transcript;
       }
     }
-    transcript = transcript.trim();
-    if (!transcript) return;
-
-    console.log('User:', transcript);
-
-    if (speakerSafeMode && (isAgentSpeaking() || Date.now() - state.lastPlaybackEndedAt < 600)) {
-      console.log('🔇 Speaker mode: ignoring mic input while speaking:', transcript);
-      addEvent('🔇 (ignored during speech)');
-      return;
-    }
-
-    const echoCleaned = stripAgentEcho(transcript, state.recentSpoken);
-    if (echoCleaned.isEcho) {
-      console.log('🔇 Ignoring echo matching agent speech:', transcript);
-      addEvent('🔇 (ignored my own voice)');
-      return;
-    }
-
-    const cleanTranscript = echoCleaned.cleaned;
-    if (echoCleaned.strippedCount > 0) {
-      console.log('✂️ Stripped merged agent speech:', transcript, '→', cleanTranscript);
-    }
-
-    if (isLikelyEcho(cleanTranscript, state.recentSpoken)) {
-      console.log('🔇 Ignoring echo matching agent speech:', cleanTranscript);
-      addEvent('🔇 (ignored my own voice)');
-      return;
-    }
-
-    const recentlyBargedIn = lastBargeInAt > 0 && Date.now() - lastBargeInAt < BARGE_IN_ECHO_GRACE_MS;
-    if (isAgentSpeaking() && !state.tentativePause && !recentlyBargedIn) {
-      console.log('🔇 Ignoring likely echo of agent speech:', cleanTranscript);
-      addEvent('🔇 (ignored my own voice)');
-      return;
-    }
-
-    handleTurn(cleanTranscript);
+    processTranscript(transcript);
   };
 
   rec.onend = function () {
     lastRecognitionActivity = Date.now();
-    if (!running) return;
+    if (!running || sttMode !== 'webspeech') return;
     if (recognitionRestartPending) return;
 
     // Chrome bug: a long-lived SpeechRecognition instance can stop yielding
@@ -939,7 +1115,7 @@ function createRecognition() {
     recognitionRestartPending = true;
     setTimeout(() => {
       recognitionRestartPending = false;
-      if (!running) return;
+      if (!running || sttMode !== 'webspeech') return;
 
       if (engineDeaf) {
         consecutiveDeadRestarts = 0;
@@ -963,11 +1139,19 @@ function createRecognition() {
   rec.onerror = function (e) {
     lastRecognitionActivity = Date.now();
     console.warn('⚠️ Recognition error:', e.error);
-    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+    if (e.error === 'not-allowed') {
       addEvent('⚠️ Speech recognition blocked — allow mic access');
       stopAgent();
+      return;
     }
-    // 'no-speech', 'audio-capture', 'network', 'aborted' are recoverable — onend restarts us
+    if (e.error === 'network' || e.error === 'service-not-allowed') {
+      consecutiveNetworkErrors += 1;
+      if (consecutiveNetworkErrors >= 2 || e.error === 'service-not-allowed') {
+        enableWhisperFallback(e.error);
+      }
+      return;
+    }
+    // 'no-speech', 'audio-capture', 'aborted' are recoverable — onend restarts us
   };
 
   // Diagnostics: make Chrome's internal recognition lifecycle visible in the console.
@@ -1133,6 +1317,8 @@ async function startAgent() {
   }
 
   running = true;
+  sttMode = 'webspeech';
+  consecutiveNetworkErrors = 0;
   setMicButtonActive(true);
   setOrbState('listening');
   setStatus('Listening');
@@ -1150,35 +1336,31 @@ async function startAgent() {
 
   const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SpeechRecognition) {
-    setStatus('Unsupported browser (use Chrome)');
-    running = false;
-    setMicButtonActive(false);
-    setOrbState('ready');
-    return;
+    enableWhisperFallback('SpeechRecognition unsupported');
+  } else {
+    // Fresh session: reset lifecycle counters and build a new engine.
+    consecutiveDeadRestarts = 0;
+    rebuildsSinceResult = 0;
+    recognition = createRecognition();
+
+    try {
+      recognition.start();
+    } catch {}
+    lastRecognitionActivity = Date.now();
+
+    recognitionWatchdog = setInterval(() => {
+      if (!running || sttMode !== 'webspeech' || !recognition) return;
+      if (recognitionRestartPending) return;
+      const idle = Date.now() - lastRecognitionActivity;
+      if (idle > 25000 && !isAgentSpeaking()) {
+        console.log(`🔄 Watchdog: recognition idle for ${(idle / 1000).toFixed(0)}s — forcing rebuild`);
+        consecutiveDeadRestarts = 4; // next onend rebuilds a fresh engine
+        try {
+          recognition.stop();
+        } catch {}
+      }
+    }, 10000);
   }
-
-  // Fresh session: reset lifecycle counters and build a new engine.
-  consecutiveDeadRestarts = 0;
-  rebuildsSinceResult = 0;
-  recognition = createRecognition();
-
-  try {
-    recognition.start();
-  } catch {}
-  lastRecognitionActivity = Date.now();
-
-  recognitionWatchdog = setInterval(() => {
-    if (!running) return;
-    if (recognitionRestartPending) return;
-    const idle = Date.now() - lastRecognitionActivity;
-    if (idle > 25000 && !isAgentSpeaking()) {
-      console.log(`🔄 Watchdog: recognition idle for ${(idle / 1000).toFixed(0)}s — forcing rebuild`);
-      consecutiveDeadRestarts = 4; // next onend rebuilds a fresh engine
-      try {
-        recognition.stop();
-      } catch {}
-    }
-  }, 10000);
 
   // Greet immediately
   const greeting = "Hi! I'm listening — ask me anything, and feel free to interrupt me.";
@@ -1189,6 +1371,8 @@ async function startAgent() {
 
 function stopAgent() {
   running = false;
+  sttMode = 'webspeech';
+  consecutiveNetworkErrors = 0;
   stopBargeInMonitor();
   if (recognitionWatchdog) {
     clearInterval(recognitionWatchdog);
@@ -1197,8 +1381,11 @@ function stopAgent() {
   interruptPlayback();
   if (recognition) {
     try {
+      recognition.onend = null;
+      recognition.onerror = null;
       recognition.stop();
     } catch {}
+    recognition = null;
   }
   setMicButtonActive(false);
   setOrbState('ready');
