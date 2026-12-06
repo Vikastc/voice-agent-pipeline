@@ -16,7 +16,7 @@ const { Readable } = require('stream');
 try {
   for (const line of fs.readFileSync(path.join(__dirname, '.env'), 'utf8').split('\n')) {
     const m = line.match(/^([A-Z0-9_]+)=(.*)$/);
-    if (m && !process.env[m[1]]) process.env[m[1]] = m[2].trim();
+    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2].trim();
   }
 } catch {
   /* no .env file — fine (e.g. on Vercel) */
@@ -147,7 +147,7 @@ app.get(['/api', '/api/health', '/health'], (_req, res) => {
   });
 });
 
-app.get(['/api/test-llm'], async (req, res) => {
+app.get(['/api/test-llm'], async (_req, res) => {
   if (!requireKey(res)) return;
   try {
     const upstream = await fetch('https://api.openai.com/v1/responses', {
@@ -275,14 +275,17 @@ app.post(['/api/llm', '/llm'], requireAuth, async (req, res) => {
   if (!userText) return res.status(400).json({ error: 'Missing userText' });
 
   const contextBlock = interruptedContext
-    ? `You were in the middle of telling the user the following when they interrupted you. This is what they have heard so far:
-"${interruptedContext}"
-Respond naturally like a person: address the user's interruption first, then continue your original point from where you left off — do NOT repeat sentences the user already heard. Bridge naturally when you resume (e.g. "as I was saying...", "anyway, to finish what I started..."). If your point was already complete before the interruption, simply answer the interruption.
+    ? `You were interrupted mid-response while speaking to the user.
+${interruptedContext}
+Respond naturally in one concise reply:
+- First briefly address what the user just said.
+- Then, only if your earlier point was incomplete, finish the remaining part smoothly without repeating what the user already heard.
+- Do NOT mention missing context or apologize if nothing was left unfinished.
 `
     : '';
 
-  const input = `You are a part of Speech To Text and Text To Speech Pipeline.
-Always answer in complete sentences so they can be converted to speech as soon as each one finishes.
+  const input = `You are a concise, natural voice assistant in a Speech-To-Text and Text-To-Speech pipeline.
+Always answer in complete, spoken-friendly sentences so each sentence can be spoken as soon as it finishes.
 ${contextBlock}
 User Query:
 ${userText}`;

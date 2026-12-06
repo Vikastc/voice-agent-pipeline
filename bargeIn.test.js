@@ -4,7 +4,7 @@
 //   2. Sustained speech >= 2.5s   -> interrupt (word gaps do NOT reset the clock).
 //   3. Cough now + noise 3s later -> still NO interrupt (not continuous speech).
 const assert = require('assert');
-const { bargeInTimingAction, BARGE_IN } = require('./public/app.js');
+const { bargeInTimingAction, BARGE_IN, isLikelyEcho, isStopCommand, stripAgentEcho } = require('./public/app.js');
 
 // Mirrors the burst bookkeeping in startBargeInMonitor's tick().
 function simulate(frames) {
@@ -101,4 +101,91 @@ assert.ok(BARGE_IN.gapToleranceMs < BARGE_IN.interruptAfterMs);
 assert.ok(BARGE_IN.resumeQuietMs < BARGE_IN.silentResumeMs);
 console.log('✓ config thresholds sane');
 
-console.log('\nAll barge-in timing checks passed.');
+// 6. Echo detection catches agent's own sentences (exact & partial) without blocking real user queries.
+{
+  const now = 100000;
+  const recent = [
+    {
+      text: 'Of course. Since I had already finished that point, there is nothing further to continue.',
+      norm: 'of course since i had already finished that point there is nothing further to continue',
+      at: now - 1500,
+    },
+    {
+      text: 'As I was saying, it generates responses by predicting which words come next.',
+      norm: 'as i was saying it generates responses by predicting which words come next',
+      at: now - 500,
+    },
+  ];
+  assert.strictEqual(
+    isLikelyEcho('Of course since I had already finished that point there is nothing further to continue', recent, now),
+    true
+  );
+  assert.strictEqual(
+    isLikelyEcho('As I was saying it generates responses by predicting which words', recent, now),
+    true
+  );
+  assert.strictEqual(isLikelyEcho('What is the capital of France?', recent, now), false);
+  assert.strictEqual(isLikelyEcho('you can stop now', recent, now), false);
+  assert.strictEqual(isLikelyEcho('okay', recent, now), false);
+  console.log('✓ echo detection filters agent speech without blocking user questions or stop commands');
+}
+
+// 7. Stop commands are recognized cleanly.
+{
+  assert.strictEqual(isStopCommand('you can stop now'), true);
+  assert.strictEqual(isStopCommand('Stop.'), true);
+  assert.strictEqual(isStopCommand('please stop'), true);
+  assert.strictEqual(isStopCommand('tell me more about AI'), false);
+  console.log('✓ stop commands recognized');
+}
+
+// 8. Merged agent speech + user interruption is cleanly stripped without losing user's question.
+{
+  const now = 200000;
+  const recent = [
+    {
+      text: 'Once upon a time, there was a helpful computer program called ChatGPT.',
+      norm: 'once upon a time there was a helpful computer program called chatgpt',
+      at: now - 2500,
+    },
+    {
+      text: 'It had learned from many books and examples of language, so people could ask it questions.',
+      norm: 'it had learned from many books and examples of language so people could ask it questions',
+      at: now - 1000,
+    },
+  ];
+
+  // Real transcript artifact from user report: stray syllable + split "chat gpt" + agent sentence
+  const pureArtifact = stripAgentEcho("I'll chat gpt it had learned from many books", recent, now);
+  assert.strictEqual(pureArtifact.isEcho, true);
+
+  // Merged agent tail + real user interruption
+  const merged = stripAgentEcho('it had learned from many books okay what is Claude then', recent, now);
+  assert.strictEqual(merged.isEcho, false);
+  assert.strictEqual(merged.cleaned, 'okay what is Claude then');
+
+  // Merged user interruption + agent tail at end
+  const mergedEnd = stripAgentEcho('what is Claude it had learned from many books', recent, now);
+  assert.strictEqual(mergedEnd.isEcho, false);
+  assert.strictEqual(mergedEnd.cleaned, 'what is Claude');
+
+  // Legitimate user question mentioning ChatGPT and books is NOT stripped
+  const realQuestion = stripAgentEcho('How does ChatGPT learn from books?', recent, now);
+  assert.strictEqual(realQuestion.isEcho, false);
+  assert.strictEqual(realQuestion.cleaned, 'How does ChatGPT learn from books?');
+
+  // Garbled STT echo from user's Goa transcript ("mandova River with going" vs "Mandovi River, with Goan...")
+  const goaRecent = [
+    {
+      text: 'Try a sunset dinner cruise on the Mandovi River, with Goan cuisine, live music, and views of Panaji at night.',
+      norm: 'try a sunset dinner cruise on the mandovi river with goan cuisine live music and views of panaji at night',
+      at: now - 1000,
+    },
+  ];
+  assert.strictEqual(isLikelyEcho('mandova River with going', goaRecent, now), true);
+  assert.strictEqual(isLikelyEcho('Tell me more about Goan cuisine', goaRecent, now), false);
+
+  console.log('✓ merged agent speech stripped cleanly while preserving user interruptions');
+}
+
+console.log('\nAll barge-in timing & echo checks passed.');

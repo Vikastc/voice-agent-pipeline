@@ -14,14 +14,18 @@ const state = {
   tentativePause: false,         // agent paused on a user sound, awaiting verdict
   sentenceTexts: {},             // seq -> sentence text of the current response
   playedUpTo: -1,                // highest seq fully played back ("heard frontier")
-  responseFullyGenerated: false, // LLM stream done → drainQueue may skip gaps
+  responseFullyGenerated: true,  // LLM stream done → drainQueue may skip gaps
   lastLoudAt: 0,                 // last mic-loud frame timestamp
   pendingDeferred: '',           // interrupted point the agent still owes the user
+  lastUserPrompt: '',            // user prompt that started the current response
+  recentSpoken: [],              // rolling window of recent agent sentences for echo detection
+  playbackStartedAt: 0,          // timestamp when current clip started playing
+  lastPlaybackEndedAt: 0,        // timestamp when playback last ended
 };
 
 const BARGE_IN = {
-  rmsThreshold: 0.06,     // mic level considered "loud"
-  consecutiveFrames: 3,   // ~50ms of loudness = a real sound → pause
+  rmsThreshold: 0.09,     // mic level considered "loud" (filtered against ambient/speaker bleed)
+  consecutiveFrames: 6,   // ~100ms of sustained loudness = a real sound → pause
   interruptAfterMs: 2500, // continuous speech past this = real interruption
   gapToleranceMs: 600,    // word gaps don't reset the burst clock
   silentResumeMs: 3000,   // while paused: hold and listen until user is quiet
@@ -36,8 +40,11 @@ let tokensUsed = 0;
 let maxTokens = 20000;
 
 const micBtn = isBrowser ? document.getElementById('micBtn') : null;
+const micBtnLabel = isBrowser ? document.getElementById('micBtnLabel') : null;
+const micIconTalk = isBrowser ? document.getElementById('micIconTalk') : null;
+const micIconStop = isBrowser ? document.getElementById('micIconStop') : null;
+const voiceOrb = isBrowser ? document.getElementById('voiceOrb') : null;
 const statusEl = isBrowser ? document.getElementById('status') : null;
-const messagesEl = isBrowser ? document.getElementById('messages') : null;
 
 // Auth & Quota Elements
 const authBar = isBrowser ? document.getElementById('authBar') : null;
@@ -54,29 +61,47 @@ const loginError = isBrowser ? document.getElementById('loginError') : null;
 const quotaModal = isBrowser ? document.getElementById('quotaModal') : null;
 const switchKeyBtn = isBrowser ? document.getElementById('switchKeyBtn') : null;
 
-const textForm = isBrowser ? document.getElementById('textForm') : null;
-const textInput = isBrowser ? document.getElementById('textInput') : null;
+const speakerSafeBtn = isBrowser ? document.getElementById('speakerSafeBtn') : null;
+const speakerSafeLabel = isBrowser ? document.getElementById('speakerSafeLabel') : null;
+
+let speakerSafeMode = isBrowser ? localStorage.getItem('va_speaker_safe') === '1' : false;
 
 function setStatus(text) {
   if (statusEl) statusEl.textContent = text;
 }
 
-function addMessage(role, text) {
-  if (!messagesEl) return;
-  const div = document.createElement('div');
-  div.className = `msg ${role}`;
-  div.textContent = text;
-  messagesEl.appendChild(div);
-  messagesEl.scrollTop = messagesEl.scrollHeight;
+function setOrbState(mode = 'ready') {
+  if (!voiceOrb) return;
+  voiceOrb.classList.remove('is-ready', 'is-listening', 'is-speaking', 'is-paused');
+  voiceOrb.classList.add(`is-${mode}`);
 }
 
-function addEvent(text) {
-  if (!messagesEl) return;
-  const div = document.createElement('div');
-  div.className = 'event';
-  div.textContent = text;
-  messagesEl.appendChild(div);
-  messagesEl.scrollTop = messagesEl.scrollHeight;
+function setMicButtonActive(active) {
+  if (micBtn) {
+    micBtn.classList.toggle('is-stop', active);
+    micBtn.setAttribute('aria-label', active ? 'Stop listening' : 'Start talking');
+  }
+  if (micBtnLabel) micBtnLabel.textContent = active ? 'Stop' : 'Talk';
+  if (micIconTalk) micIconTalk.style.display = active ? 'none' : '';
+  if (micIconStop) micIconStop.style.display = active ? '' : 'none';
+}
+
+function syncSpeakerSafeButton() {
+  if (speakerSafeBtn) {
+    speakerSafeBtn.classList.toggle('is-active', speakerSafeMode);
+    speakerSafeBtn.setAttribute('aria-pressed', speakerSafeMode ? 'true' : 'false');
+  }
+  if (speakerSafeLabel) {
+    speakerSafeLabel.textContent = speakerSafeMode ? 'Speaker Mode: On' : 'Barge-in: On';
+  }
+}
+
+function addMessage(_role, _text) {
+  // Speech-to-speech mode: no transcript text is rendered in the UI.
+}
+
+function addEvent(_text) {
+  // Speech-to-speech mode: events stay in console logs only.
 }
 
 // ---------------- Quota & Modal Management ----------------
@@ -174,6 +199,164 @@ const ACK_WORDS = new Set([
 
 function normalizeText(text = '') {
   return text.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+const STOP_PHRASES = new Set([
+  'stop', 'stop talking', 'stop speaking', 'you can stop', 'you can stop now',
+  'please stop', 'stop now', 'be quiet', 'quiet', 'shut up', 'cancel',
+  'never mind', 'nevermind', 'thats enough', 'that is enough', 'enough',
+]);
+
+function isStopCommand(text = '') {
+  return STOP_PHRASES.has(normalizeText(text));
+}
+
+const ECHO_WINDOW_MS = 18000;
+
+function recordAgentSpoken(text = '', now = Date.now()) {
+  const norm = normalizeText(text);
+  if (!norm) return;
+  const existing = state.recentSpoken.find((item) => item.norm === norm);
+  if (existing) {
+    existing.at = now;
+  } else {
+    state.recentSpoken.push({ text, norm, at: now });
+  }
+  const cutoff = now - ECHO_WINDOW_MS;
+  state.recentSpoken = state.recentSpoken.filter((item) => item.at >= cutoff).slice(-20);
+}
+
+const SINGLE_WORD_ALLOWLIST = new Set([
+  'why', 'what', 'how', 'who', 'when', 'where', 'which',
+  'wait', 'hold', 'repeat', 'explain', 'elaborate', 'clarify',
+  'hey', 'hello', 'hi', 'no', 'yes',
+]);
+
+function stripAgentEcho(transcript = '', recentSpoken = state.recentSpoken, now = Date.now()) {
+  const origTokens = transcript.trim().split(/\s+/).filter(Boolean);
+  if (!origTokens.length) return { isEcho: true, cleaned: '', strippedCount: 0 };
+
+  const recent = recentSpoken.filter((item) => now - item.at <= ECHO_WINDOW_MS);
+  if (!recent.length) return { isEcho: false, cleaned: transcript.trim(), strippedCount: 0 };
+
+  const agentCompact = recent.map((r) => r.norm.replace(/\s+/g, '')).join('');
+  if (!agentCompact) return { isEcho: false, cleaned: transcript.trim(), strippedCount: 0 };
+
+  const tCompact = origTokens.map((t) => t.toLowerCase().replace(/[^a-z0-9]/g, ''));
+  const kept = [];
+  let strippedCount = 0;
+  let i = 0;
+
+  while (i < origTokens.length) {
+    let bestJ = -1;
+    for (let j = origTokens.length; j > i; j--) {
+      const tokenCount = j - i;
+      const atBoundary = i === 0 || j === origTokens.length;
+      if (tokenCount < 3 || (!atBoundary && tokenCount < 4)) continue;
+
+      const span = tCompact.slice(i, j).join('');
+      if (span.length < 14) continue;
+
+      if (agentCompact.includes(span)) {
+        bestJ = j;
+        break;
+      }
+    }
+
+    if (bestJ !== -1) {
+      strippedCount += bestJ - i;
+      i = bestJ;
+    } else {
+      kept.push(origTokens[i]);
+      i += 1;
+    }
+  }
+
+  if (strippedCount === 0) {
+    return { isEcho: false, cleaned: transcript.trim(), strippedCount: 0 };
+  }
+
+  const cleaned = kept.join(' ').trim();
+  if (!cleaned) {
+    return { isEcho: true, cleaned: '', strippedCount };
+  }
+
+  if (kept.length === 1) {
+    const singleNorm = normalizeText(cleaned);
+    if (!isAcknowledgment(cleaned) && !isStopCommand(cleaned) && !SINGLE_WORD_ALLOWLIST.has(singleNorm)) {
+      return { isEcho: true, cleaned: '', strippedCount };
+    }
+  }
+
+  return { isEcho: false, cleaned, strippedCount };
+}
+
+function editDistance(a, b) {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  const dp = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = dp[j];
+      dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
+      prev = tmp;
+    }
+  }
+  return dp[b.length];
+}
+
+function fuzzyWordMatches(word, refWords) {
+  if (refWords.includes(word)) return true;
+  if (word.length < 4) return false;
+  for (const rw of refWords) {
+    if (rw.length < 4) continue;
+    if (Math.abs(word.length - rw.length) > 2) continue;
+    const dist = editDistance(word, rw);
+    const maxDist = Math.max(word.length, rw.length) >= 7 ? 2 : 1;
+    if (dist <= maxDist) return true;
+    if (dist === 2 && word.slice(0, 2) === rw.slice(0, 2)) return true;
+  }
+  return false;
+}
+
+function isLikelyEcho(transcript = '', recentSpoken = state.recentSpoken, now = Date.now()) {
+  const norm = normalizeText(transcript);
+  if (!norm || isStopCommand(norm)) return false;
+
+  const tWords = norm.split(' ').filter(Boolean);
+  if (tWords.length < 3 && norm.length < 14) return false;
+
+  const recent = recentSpoken.filter((item) => now - item.at <= ECHO_WINDOW_MS);
+  if (!recent.length) return false;
+
+  const compactTranscript = norm.replace(/\s+/g, '');
+  const compactCombined = recent.map((r) => r.norm.replace(/\s+/g, '')).join('');
+  if (compactCombined.includes(compactTranscript) && compactTranscript.length >= 12) return true;
+
+  for (let idx = 0; idx < recent.length; idx++) {
+    const item = recent[idx];
+    if (item.norm.includes(norm) || (norm.includes(item.norm) && item.norm.length >= 12)) {
+      return true;
+    }
+    const windowText = idx + 1 < recent.length ? `${item.norm} ${recent[idx + 1].norm}` : item.norm;
+    const rWords = windowText.split(' ').filter(Boolean);
+    let overlap = 0;
+    let contentMatches = 0;
+    for (const w of tWords) {
+      if (fuzzyWordMatches(w, rWords)) {
+        overlap++;
+        if (w.length >= 4) contentMatches++;
+      }
+    }
+    if (overlap / tWords.length >= 0.7 && contentMatches >= 1) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function isAcknowledgment(text = '') {
@@ -316,6 +499,7 @@ const MAX_CONCURRENT_TTS = 2;
 async function speak(text = '', seq = 0) {
   const session = state.playbackSession;
   state.sentenceTexts[seq] = text;
+  recordAgentSpoken(text);
 
   // Wait for a free TTS slot (concurrency limiter).
   while (activeTtsRequests >= MAX_CONCURRENT_TTS) {
@@ -404,6 +588,12 @@ async function drainQueue(session) {
         delete state.pendingClips[seq];
         state.nextToPlay += 1;
 
+        if (state.sentenceTexts[seq]) {
+          recordAgentSpoken(state.sentenceTexts[seq]);
+        }
+        state.playbackStartedAt = Date.now();
+        setOrbState('speaking');
+        setStatus('Agent speaking');
         const audioUrl = URL.createObjectURL(audioBlob);
         const audio = new Audio(audioUrl);
 
@@ -413,6 +603,7 @@ async function drainQueue(session) {
               if (state.currentAudioObj?.audio === audio) {
                 state.currentAudioObj = null;
               }
+              state.lastPlaybackEndedAt = Date.now();
               URL.revokeObjectURL(audioUrl);
             };
 
@@ -445,12 +636,34 @@ async function drainQueue(session) {
     }
   } finally {
     state.isPlaying = false;
+    if (
+      session === state.playbackSession &&
+      state.responseFullyGenerated &&
+      activeTtsRequests === 0 &&
+      Object.keys(state.pendingClips).length === 0 &&
+      !state.currentAudioObj
+    ) {
+      // Response finished playing naturally — clear interruption state so the next turn starts fresh.
+      state.playedUpTo = -1;
+      state.sentenceTexts = {};
+      state.pendingDeferred = '';
+      state.lastPlaybackEndedAt = Date.now();
+      lastBargeInAt = 0;
+      if (running) {
+        setOrbState('listening');
+        setStatus('Listening');
+      } else {
+        setOrbState('ready');
+        setStatus('Ready');
+      }
+    }
   }
 }
 
 function interruptPlayback() {
   state.playbackSession += 1;
   state.tentativePause = false;
+  state.lastPlaybackEndedAt = Date.now();
 
   if (state.currentAudioObj) {
     const { audio, audioUrl, resolve } = state.currentAudioObj;
@@ -468,15 +681,16 @@ function interruptPlayback() {
 }
 
 let lastBargeInAt = 0;
-const BARGE_IN_ECHO_GRACE_MS = 10000;
+const BARGE_IN_ECHO_GRACE_MS = 2000;
+const PLAYBACK_SETTLE_MS = 350;
 
 function pauseForBargeIn() {
-  if (state.tentativePause || !state.currentAudioObj) return;
+  if (speakerSafeMode || state.tentativePause || !state.currentAudioObj) return;
   state.tentativePause = true;
   lastBargeInAt = Date.now();
   state.currentAudioObj.audio.pause();
-  addEvent('⏸ Paused — listening to you…');
-  setStatus('Paused — listening…');
+  setOrbState('paused');
+  setStatus('Paused');
 }
 
 function resumeForAcknowledgment() {
@@ -486,8 +700,10 @@ function resumeForAcknowledgment() {
     return;
   }
   state.tentativePause = false;
-  addEvent('▶ Resuming');
-  setStatus('Agent speaking…');
+  lastBargeInAt = 0;
+  state.playbackStartedAt = Date.now();
+  setOrbState('speaking');
+  setStatus('Agent speaking');
   if (state.currentAudioObj) {
     state.currentAudioObj.audio.play().catch(() => {});
   }
@@ -573,10 +789,18 @@ async function startBargeInMonitor() {
     const prevLoudAt = state.lastLoudAt;
 
     if (loudEnough) {
+      if (speakerSafeMode && isAgentSpeaking()) {
+        loudFrames = 0;
+        burstStart = 0;
+        requestAnimationFrame(tick);
+        return;
+      }
+
       if (!burstStart || now - prevLoudAt > BARGE_IN.gapToleranceMs) burstStart = now;
       state.lastLoudAt = now;
 
-      if (!state.tentativePause && isAgentSpeaking()) {
+      const settled = now - state.playbackStartedAt >= PLAYBACK_SETTLE_MS;
+      if (!state.tentativePause && isAgentSpeaking() && settled) {
         loudFrames += 1;
         if (loudFrames >= BARGE_IN.consecutiveFrames) {
           console.log('⏸ Barge-in from mic level', rms.toFixed(3));
@@ -658,14 +882,38 @@ function createRecognition() {
 
     console.log('User:', transcript);
 
-    const recentlyBargedIn = Date.now() - lastBargeInAt < BARGE_IN_ECHO_GRACE_MS;
-    if (isAgentSpeaking() && !state.tentativePause && !recentlyBargedIn) {
-      console.log('🔇 Ignoring likely echo of agent speech:', transcript);
+    if (speakerSafeMode && (isAgentSpeaking() || Date.now() - state.lastPlaybackEndedAt < 600)) {
+      console.log('🔇 Speaker mode: ignoring mic input while speaking:', transcript);
+      addEvent('🔇 (ignored during speech)');
+      return;
+    }
+
+    const echoCleaned = stripAgentEcho(transcript, state.recentSpoken);
+    if (echoCleaned.isEcho) {
+      console.log('🔇 Ignoring echo matching agent speech:', transcript);
       addEvent('🔇 (ignored my own voice)');
       return;
     }
 
-    handleTurn(transcript);
+    const cleanTranscript = echoCleaned.cleaned;
+    if (echoCleaned.strippedCount > 0) {
+      console.log('✂️ Stripped merged agent speech:', transcript, '→', cleanTranscript);
+    }
+
+    if (isLikelyEcho(cleanTranscript, state.recentSpoken)) {
+      console.log('🔇 Ignoring echo matching agent speech:', cleanTranscript);
+      addEvent('🔇 (ignored my own voice)');
+      return;
+    }
+
+    const recentlyBargedIn = lastBargeInAt > 0 && Date.now() - lastBargeInAt < BARGE_IN_ECHO_GRACE_MS;
+    if (isAgentSpeaking() && !state.tentativePause && !recentlyBargedIn) {
+      console.log('🔇 Ignoring likely echo of agent speech:', cleanTranscript);
+      addEvent('🔇 (ignored my own voice)');
+      return;
+    }
+
+    handleTurn(cleanTranscript);
   };
 
   rec.onend = function () {
@@ -785,31 +1033,64 @@ async function handleTurn(transcript) {
 
   addMessage('user', transcript);
 
+  if (isStopCommand(transcript)) {
+    console.log('⏹ Stop command — halting playback');
+    interruptPlayback();
+    state.playedUpTo = -1;
+    state.sentenceTexts = {};
+    state.pendingDeferred = '';
+    state.responseFullyGenerated = true;
+    lastBargeInAt = 0;
+    setOrbState(running ? 'listening' : 'ready');
+    setStatus(running ? 'Listening' : 'Ready');
+    return;
+  }
+
   if (isAcknowledgment(transcript)) {
     console.log('🙂 Acknowledgment — agent continues speaking');
-    addEvent('🙂 — continuing');
     resumeForAcknowledgment();
     return;
   }
 
   console.log('🗣 Answering:', transcript);
-  addEvent('🛑 Answering you…');
-  setStatus('Answering…');
+  setOrbState('speaking');
+  setStatus('Thinking…');
 
+  const wasSpeaking = isAgentSpeaking() || !state.responseFullyGenerated || state.tentativePause;
+  const wasFullyGenerated = state.responseFullyGenerated;
   const playedUpTo = state.playedUpTo;
   const oldSentences = { ...state.sentenceTexts };
+  const prevPrompt = state.lastUserPrompt;
 
   interruptPlayback();
 
-  const heard = [];
-  for (let i = 0; i <= playedUpTo; i++) {
-    if (oldSentences[i]) heard.push(oldSentences[i]);
+  let interruptedContext = '';
+  if (wasSpeaking) {
+    const heard = [];
+    const unheard = [];
+    const seqs = Object.keys(oldSentences).map(Number).sort((a, b) => a - b);
+    for (const s of seqs) {
+      if (s <= playedUpTo) heard.push(oldSentences[s]);
+      else unheard.push(oldSentences[s]);
+    }
+    if (unheard.length > 0 || !wasFullyGenerated) {
+      const parts = [];
+      if (heard.length) parts.push(`Already spoken to user: "${heard.join(' ')}"`);
+      if (unheard.length) parts.push(`Unsaid remainder you were about to speak: "${unheard.join(' ')}"`);
+      if (prevPrompt) parts.push(`Original user question: "${prevPrompt}"`);
+      interruptedContext = parts.join('\n');
+    }
+  } else if (state.pendingDeferred) {
+    interruptedContext = state.pendingDeferred;
   }
-  const interruptedContext = state.pendingDeferred || heard.join(' ');
-  state.pendingDeferred = interruptedContext;
+
+  state.playedUpTo = -1;
   state.sentenceTexts = {};
+  state.pendingDeferred = interruptedContext;
+  state.lastUserPrompt = transcript;
+  lastBargeInAt = 0;
   if (interruptedContext) {
-    addEvent('📝 Will finish my earlier point after this');
+    addEvent('📝 Will address & finish my earlier point');
   }
 
   let seq = 0;
@@ -823,19 +1104,6 @@ async function handleTurn(transcript) {
       speak(chunk.delta, seq++);
     }
 
-    if (interruptedContext && session === state.playbackSession) {
-      addEvent('📝 Continuing my earlier point');
-      for await (const chunk of llmStreaming(
-        '(Continue exactly where you left off before my interruption.)',
-        interruptedContext,
-        'continue'
-      )) {
-        if (session !== state.playbackSession) break;
-        addMessage('agent', chunk.delta);
-        speak(chunk.delta, seq++);
-      }
-    }
-
     if (session === state.playbackSession) {
       state.responseFullyGenerated = true;
       drainQueue(session);
@@ -844,13 +1112,12 @@ async function handleTurn(transcript) {
   } catch (err) {
     console.error('Turn handling error:', err);
     if (session === state.playbackSession) {
-      addEvent('⚠️ Something went wrong — try again');
-      setStatus('Ready — tap the mic and talk');
+      setOrbState(running ? 'listening' : 'ready');
+      setStatus(running ? 'Listening' : 'Ready');
       state.responseFullyGenerated = true;
       drainQueue(session);
     }
   }
-  setStatus('Agent speaking…');
 }
 
 async function startAgent() {
@@ -866,25 +1133,27 @@ async function startAgent() {
   }
 
   running = true;
-  micBtn.classList.add('listening');
-  setStatus('Listening… tap the mic to stop');
-  addEvent('🎤 Session started');
+  setMicButtonActive(true);
+  setOrbState('listening');
+  setStatus('Listening');
 
   stopBargeInMonitor();
   try {
     await startBargeInMonitor();
   } catch (err) {
-    addEvent('⚠️ Microphone access denied — allow it and tap again');
     setStatus('Microphone blocked');
     running = false;
-    micBtn.classList.remove('listening');
+    setMicButtonActive(false);
+    setOrbState('ready');
     return;
   }
 
   const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SpeechRecognition) {
-    addEvent('⚠️ This browser does not support speech recognition (try Chrome or type below)');
-    setStatus('Unsupported browser — use text input');
+    setStatus('Unsupported browser (use Chrome)');
+    running = false;
+    setMicButtonActive(false);
+    setOrbState('ready');
     return;
   }
 
@@ -913,8 +1182,8 @@ async function startAgent() {
 
   // Greet immediately
   const greeting = "Hi! I'm listening — ask me anything, and feel free to interrupt me.";
-  addMessage('agent', greeting);
-  setStatus('Agent speaking…');
+  setOrbState('speaking');
+  setStatus('Agent speaking');
   speak(greeting, 0);
 }
 
@@ -931,9 +1200,9 @@ function stopAgent() {
       recognition.stop();
     } catch {}
   }
-  if (micBtn) micBtn.classList.remove('listening');
-  setStatus('Stopped — tap the mic to start again');
-  addEvent('⏹ Session stopped');
+  setMicButtonActive(false);
+  setOrbState('ready');
+  setStatus('Ready');
 }
 
 // ---------------- wiring & initialization ----------------
@@ -984,8 +1253,8 @@ if (isBrowser) {
 
         // Greet on first login
         const greeting = "Hi! I'm listening — ask me anything, and feel free to interrupt me.";
-        addMessage('agent', greeting);
-        setStatus('Agent speaking…');
+        setOrbState('speaking');
+        setStatus('Agent speaking');
         speak(greeting, 0);
       } catch (err) {
         if (loginError) {
@@ -1006,8 +1275,7 @@ if (isBrowser) {
       localStorage.removeItem('va_token');
       if (authBar) authBar.style.display = 'none';
       showAuthModal();
-      setStatus('Signed out — enter access key to start');
-      addEvent('🔒 Signed out');
+      setStatus('Signed out');
     });
   }
 
@@ -1022,28 +1290,19 @@ if (isBrowser) {
     });
   }
 
-  if (textForm && textInput) {
-    textForm.addEventListener('submit', (e) => {
-      e.preventDefault();
-      const val = textInput.value.trim();
-      if (!val) return;
-      if (!authToken) {
-        showAuthModal();
-        return;
-      }
-      if (tokensUsed >= maxTokens) {
-        showQuotaModal();
-        return;
-      }
-      textInput.value = '';
-      handleTurn(val);
+  syncSpeakerSafeButton();
+  if (speakerSafeBtn) {
+    speakerSafeBtn.addEventListener('click', () => {
+      speakerSafeMode = !speakerSafeMode;
+      localStorage.setItem('va_speaker_safe', speakerSafeMode ? '1' : '0');
+      syncSpeakerSafeButton();
     });
   }
 
   verifyAuthSession();
 }
 
-// Exports let bargeIn.test.js exercise the pure timing rules in Node.
+// Exports let bargeIn.test.js exercise the pure timing & echo rules in Node.
 if (typeof module !== 'undefined') {
-  module.exports = { bargeInTimingAction, BARGE_IN };
+  module.exports = { bargeInTimingAction, BARGE_IN, isLikelyEcho, isStopCommand, stripAgentEcho };
 }

@@ -3,80 +3,175 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Voice Agent — talk to me</title>
-    <link rel="icon" href="data:," />
+    <title>Voice Agent</title>
+    <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
     <link rel="stylesheet" href="style.css" />
   </head>
-  <body>
-    <main class="app">
-      <header>
-        <div id="authBar" class="auth-bar" style="display: none;">
-          <div class="user-badge">
-            <span class="user-icon">👤</span>
-            <span id="userName">User</span>
-          </div>
-          <div class="quota-container">
-            <div class="quota-pill">
-              <span class="bolt">⚡</span>
-              <span id="tokensRemaining">20,000</span> / 20,000 tokens left
-            </div>
-            <div class="quota-bar">
-              <div id="quotaProgress" class="quota-progress" style="width: 100%;"></div>
-            </div>
-          </div>
-          <button id="logoutBtn" class="logout-btn" type="button" title="Sign out / Switch key">Sign Out</button>
+  <body class="dot-matrix">
+    <main class="shell">
+      <!-- Top Session / Quota Bar -->
+      <div id="authBar" class="auth-bar" style="display: none;">
+        <div class="auth-meta">
+          <span class="meta-dot"></span>
+          <span id="userName">USER</span>
         </div>
 
-        <h1>🎙️ Voice Agent</h1>
-        <p class="subtitle">Click the mic, then just talk. Interrupt me anytime — I'll listen, answer, and finish my point.</p>
-      </header>
+        <div class="quota-container">
+          <div class="quota-pill">
+            <span>TOKENS:</span>
+            <span id="tokensRemaining">20,000</span>
+            <span>/ 20,000 LEFT</span>
+          </div>
+          <div class="quota-bar">
+            <div id="quotaProgress" class="quota-progress" style="width: 100%;"></div>
+          </div>
+        </div>
 
-      <button id="micBtn" aria-label="Start the voice agent">
-        <span class="mic-icon">🎙️</span>
-      </button>
-      <div id="status" class="status">Tap the mic to start</div>
+        <button id="logoutBtn" class="nothing-btn nothing-btn-outline nothing-btn-sm" type="button">
+          Sign Out
+        </button>
+      </div>
 
-      <div id="messages" class="messages" aria-live="polite"></div>
+      <!-- Centered Voice Interface -->
+      <section class="stage">
+        <header class="hero-header">
+          <h1>VOICE AGENT</h1>
+          <p class="subtitle">Minimal &bull; Speech-to-Speech &bull; Connected</p>
+        </header>
 
-      <form id="textForm" class="text-form">
-        <input type="text" id="textInput" placeholder="Type a message or tap the mic to speak…" autocomplete="off" />
-        <button type="submit" id="sendBtn">Send</button>
-      </form>
+        <div class="voice-interface">
+          <!-- Voice Orb (inspired by VoiceIndicator) -->
+          <div id="voiceOrb" class="voice-orb is-ready" aria-hidden="true">
+            <div class="voice-orb-glow"></div>
+            <div class="voice-orb-circle">
+              <div class="voice-orb-dot"></div>
+              <div class="voice-orb-ring ring-1"></div>
+              <div class="voice-orb-ring ring-2"></div>
+            </div>
+          </div>
 
-      <p class="hint">
-        Try: interrupt me with a question while I'm talking, or just say “okay” —
-        I'll pause, listen, and pick up where I left off.
-      </p>
+          <!-- Voice Controls (inspired by VoiceControls) -->
+          <div class="voice-controls">
+            <button
+              id="micBtn"
+              class="nothing-btn nothing-btn-primary"
+              type="button"
+              aria-label="Start talking"
+            >
+              <svg
+                id="micIconTalk"
+                class="btn-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                <line x1="12" x2="12" y1="19" y2="22" />
+              </svg>
+              <svg
+                id="micIconStop"
+                class="btn-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                style="display: none;"
+              >
+                <rect width="14" height="14" x="5" y="5" rx="1" />
+              </svg>
+              <span id="micBtnLabel">Talk</span>
+            </button>
+
+            <button
+              id="speakerSafeBtn"
+              class="nothing-btn nothing-btn-outline"
+              type="button"
+              aria-pressed="false"
+              title="Pause mic listening while the agent speaks (recommended without headphones)"
+            >
+              <svg
+                class="btn-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+              </svg>
+              <span id="speakerSafeLabel">Barge-in: On</span>
+            </button>
+          </div>
+
+          <!-- Status Indicator -->
+          <div class="status-wrap">
+            <p class="status-line">STATUS: <span id="status">READY</span></p>
+          </div>
+        </div>
+
+        <footer class="hero-footer">
+          <p>Powered by Voice Intelligence</p>
+        </footer>
+      </section>
     </main>
 
     <!-- Authentication Modal -->
     <div id="authModal" class="modal-backdrop" style="display: none;">
       <div class="modal-card">
-        <div class="modal-icon">🔐</div>
-        <h2>Access Required</h2>
-        <p class="modal-desc">Enter your Access Key to start your voice agent session (20,000 tokens allowance per user).</p>
+        <h2>ACCESS VOICE AGENT</h2>
+        <p class="modal-desc">
+          Enter your access key to start a speech-to-speech session (20,000 token allowance).
+        </p>
         <form id="loginForm">
           <div class="input-group">
-            <label for="accessKeyInput">Access Key</label>
-            <input type="text" id="accessKeyInput" placeholder="Enter your access key…" autocomplete="off" required />
+            <label for="accessKeyInput">ACCESS KEY</label>
+            <input
+              type="text"
+              id="accessKeyInput"
+              placeholder="Enter your access key…"
+              autocomplete="off"
+              required
+            />
           </div>
           <div id="loginError" class="login-error" style="display: none;"></div>
-          <button type="submit" id="loginSubmitBtn" class="btn-primary">Start Session</button>
+          <button type="submit" id="loginSubmitBtn" class="nothing-btn nothing-btn-primary btn-full">
+            Start Session
+          </button>
         </form>
         <div class="modal-footer">
-          <span>Need an access key? Contact the administrator.</span>
+          <span>Contact your administrator if you need an access key.</span>
         </div>
       </div>
     </div>
 
     <!-- Quota Exhausted Modal -->
     <div id="quotaModal" class="modal-backdrop" style="display: none;">
-      <div class="modal-card quota-card">
-        <div class="modal-icon">⛔</div>
-        <h2>Quota Exhausted</h2>
-        <p class="modal-desc">You have used all 20,000 tokens for this access key.</p>
-        <p class="quota-subtext">Contact your administrator or switch to another access key to continue.</p>
-        <button id="switchKeyBtn" class="btn-primary" type="button">Switch Access Key</button>
+      <div class="modal-card">
+        <h2>QUOTA REACHED</h2>
+        <p class="modal-desc">
+          You have used all 20,000 tokens for this access key.
+        </p>
+        <p class="quota-subtext">
+          Switch to another access key or contact your administrator to continue.
+        </p>
+        <button id="switchKeyBtn" class="nothing-btn nothing-btn-primary btn-full" type="button">
+          Switch Access Key
+        </button>
       </div>
     </div>
 
